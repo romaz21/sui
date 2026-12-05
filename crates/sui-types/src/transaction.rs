@@ -2338,7 +2338,7 @@ pub fn is_gasless_transaction(gas_data: &GasData, transaction_kind: &Transaction
     is_gas_paid_from_address_balance(gas_data, transaction_kind) && gas_data.price == 0
 }
 
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum TransactionExpiration {
     /// The transaction has no expiration
     None,
@@ -2368,6 +2368,35 @@ pub enum TransactionExpiration {
         /// User-provided uniqueness identifier to differentiate otherwise identical transactions
         nonce: u32,
     },
+    /// Everything in `ValidDuring`, plus a restriction on which validators may propose the
+    /// transaction in consensus. Wire format of upstream MystenLabs/sui#27454 (fe6440c5);
+    /// ported for decoding only, without the validator-side proposer checks.
+    Validity {
+        /// Transaction invalid before this epoch. Must equal current epoch.
+        min_epoch: Option<EpochId>,
+        /// Transaction expires after this epoch. Must equal current epoch
+        max_epoch: Option<EpochId>,
+        /// Earliest time (Unix seconds) at which the transaction is valid.
+        min_timestamp: Option<u64>,
+        /// Latest consensus commit time (Unix seconds) at which the transaction is valid.
+        max_timestamp: Option<u64>,
+        /// Network identifier to prevent cross-chain replay
+        chain: ChainIdentifier,
+        /// User-provided uniqueness identifier to differentiate otherwise identical transactions
+        nonce: u32,
+        /// The validators allowed to propose this transaction in consensus, if it restricts them.
+        allowed_proposers: Option<AllowedProposers>,
+    },
+}
+
+/// The validators allowed to propose a transaction in consensus (upstream #27454).
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
+pub struct AllowedProposers {
+    /// The epoch whose committee `proposers` indexes into.
+    pub epoch: EpochId,
+    /// Committee indices of the allowed proposers, strictly increasing.
+    #[serde(with = "nonempty_as_vec")]
+    pub proposers: NonEmpty<u32>,
 }
 
 impl TransactionExpiration {
@@ -2376,11 +2405,31 @@ impl TransactionExpiration {
     /// Either the transaction is statically invalid (current epoch not within range) or the
     /// validator will remember if the transaction was already executed.
     pub fn is_replay_protected(&self) -> bool {
-        matches!(self, TransactionExpiration::ValidDuring {
+        matches!(
+            self,
+            TransactionExpiration::ValidDuring {
                 min_epoch: Some(min_epoch),
                 max_epoch: Some(max_epoch),
                 ..
-            } if *max_epoch == *min_epoch || *max_epoch == min_epoch.saturating_add(1))
+            }
+            | TransactionExpiration::Validity {
+                min_epoch: Some(min_epoch),
+                max_epoch: Some(max_epoch),
+                ..
+            } if *max_epoch == *min_epoch || *max_epoch == min_epoch.saturating_add(1)
+        )
+    }
+
+    /// The validators allowed to propose this transaction in consensus during `epoch`; a set
+    /// recorded for another epoch is ignored (upstream semantics).
+    pub fn allowed_proposers(&self, epoch: EpochId) -> Option<&AllowedProposers> {
+        match self {
+            TransactionExpiration::Validity {
+                allowed_proposers: Some(allowed),
+                ..
+            } if allowed.epoch == epoch => Some(allowed),
+            _ => None,
+        }
     }
 }
 
@@ -3179,7 +3228,15 @@ impl TransactionDataAPI for TransactionDataV1 {
                 min_timestamp,
                 max_timestamp,
                 chain,
-                nonce: _,
+                ..
+            }
+            | TransactionExpiration::Validity {
+                min_epoch,
+                max_epoch,
+                min_timestamp,
+                max_timestamp,
+                chain,
+                ..
             } => {
                 if min_timestamp.is_some() || max_timestamp.is_some() {
                     return Err(UserInputError::Unsupported(
